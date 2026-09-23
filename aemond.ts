@@ -121,14 +121,18 @@ function extractFilename(url: string): string {
 // Each builder returns the executable to spawn + its argv.
 const players: Record<
   string,
-  (url: string, startTime: string, opts?: { socketPath?: string }) => { cmd: string; args: string[] }
+  (
+    url: string,
+    startTime: string,
+    opts?: { socketPath?: string; scriptOpts?: string },
+  ) => { cmd: string; args: string[] }
 > = {
-  mpv: (url, startTime, opts) => ({
-    cmd: "mpv",
-    args: opts?.socketPath
-      ? [url, `--start=${startTime}`, `--input-ipc-server=${opts.socketPath}`]
-      : [url, `--start=${startTime}`],
-  }),
+  mpv: (url, startTime, opts) => {
+    const args = [url, `--start=${startTime}`];
+    if (opts?.socketPath) args.push(`--input-ipc-server=${opts.socketPath}`);
+    if (opts?.scriptOpts) args.push(`--script-opts=${opts.scriptOpts}`);
+    return { cmd: "mpv", args };
+  },
   vlc: (url, startTime) => ({
     cmd: process.platform === "darwin" ? "/Applications/VLC.app/Contents/MacOS/vlc" : "vlc",
     args: [url, `--start-time=${timeToSeconds(startTime)}`],
@@ -140,7 +144,12 @@ const players: Record<
   }),
 };
 
-function resolveCommand(player: string, url: string, startTime: string, opts?: { socketPath?: string }) {
+function resolveCommand(
+  player: string,
+  url: string,
+  startTime: string,
+  opts?: { socketPath?: string; scriptOpts?: string },
+) {
   const builder = players[player.toLowerCase()];
   if (builder) return builder(url, startTime, opts);
   // Unknown player name: treat it as the literal executable and just pass the url.
@@ -168,6 +177,11 @@ function buildMpvSocketPath(torrentId?: number, fileId?: number): string {
 // reports playback position back to the server. Fire-and-forget; failures are
 // logged and never crash the daemon.
 function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
+  let currentToken = opts.token;
+  let nextData: any = null;
+  let fetchStarted = false;
+  let switching = false;
+
   let client: ReturnType<typeof connect> | null = null;
   let buffer = "";
   let lastPos = 0;
@@ -185,12 +199,41 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        token: opts.token,
+        token: currentToken,
         position: Math.max(0, position),
         duration: duration ?? null,
         completed,
       }),
     }).catch(() => {});
+  };
+
+  const fetchNextEpisode = async (retriesLeft = 1) => {
+    try {
+      const url = opts.reportUrl.replace(/\/api\/progress$/, "/api/next-episode");
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: currentToken }),
+      });
+      if (res.status === 409 && retriesLeft > 0) {
+        // CDN lock held — single retry after ~1.5s
+        setTimeout(() => fetchNextEpisode(retriesLeft - 1), 1500);
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        if (data.next) {
+          nextData = data.next;
+          if (client && !switching) {
+            client.write(JSON.stringify({
+              command: ["script-message", "webdoma-show-overlay", JSON.stringify(nextData)]
+            }) + "\n");
+          }
+        }
+      }
+    } catch (e) {
+      console.error("fetchNextEpisode error", e);
+    }
   };
 
   const teardown = () => {
@@ -213,13 +256,43 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
       if (msg.id === 1 && typeof msg.data === "number") {
         // time-pos fires many times/sec — just cache it (debounced via interval)
         lastPos = msg.data;
+        if (lastDuration && !fetchStarted && !switching) {
+          if (lastDuration - lastPos <= 40) {
+            fetchStarted = true;
+            fetchNextEpisode();
+          }
+        }
       } else if (msg.id === 2 && typeof msg.data === "boolean") {
         playing = !msg.data;
         if (msg.data === true) report(lastPos, lastDuration, false);
-      } else if (msg.id === 3 && typeof msg.data === "number") {
-        lastDuration = msg.data;
+      } else if (msg.id === 3) {
+        // During loadfile replace mpv emits a data-less duration event before
+        // the new file's value — null it so the prefetch window can't fire on
+        // the previous episode's duration.
+        lastDuration = typeof msg.data === "number" ? msg.data : null;
       }
+    } else if (msg.event === "client-message" && msg.args && msg.args[0] === "webdoma-play-next") {
+      if (!nextData || switching) return;
+      switching = true;
+      report(lastPos, lastDuration, true);
+      currentToken = nextData.token;
+      if (client) {
+        client.write(JSON.stringify({
+          command: ["loadfile", nextData.url, "replace", -1, "start=" + (nextData.startTime || "00:00")]
+        }) + "\n");
+        client.write(JSON.stringify({
+          command: ["script-message", "webdoma-hide-overlay"]
+        }) + "\n");
+      }
+      nextData = null;
+      fetchStarted = false;
     } else if (msg.event === "end-file") {
+      if (switching) {
+        // Intermediate end-file of the replaced file (reason=stop). Only a
+        // terminal quit or a failed load of the new file ends the monitor.
+        if (msg.reason === "quit" || msg.reason === "error") teardown();
+        return;
+      }
       if (msg.reason === "eof") {
         report(lastDuration ?? lastPos, lastDuration, true);
       } else {
@@ -227,6 +300,8 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
         report(lastPos, lastDuration, false);
       }
       teardown();
+    } else if (msg.event === "file-loaded") {
+      switching = false;
     }
   };
 
@@ -347,9 +422,16 @@ Bun.serve({
 
       // mpv only: enable IPC + progress reporting when the caller supplied a
       // reportUrl and token. Backward-compatible — old callers skip this.
+      const isMpv = (player || "").toLowerCase() === "mpv";
       const socketPath =
-        (player || "").toLowerCase() === "mpv" && reportUrl && token
+        isMpv && reportUrl && token
           ? buildMpvSocketPath(torrent_id, file_id)
+          : undefined;
+      // Passed to the webdoma_next.lua script (overlay + next-episode fetch).
+      // Same guard as socketPath; never logged.
+      const scriptOpts =
+        isMpv && reportUrl && token
+          ? `webdoma-token=${token},webdoma-report-url=${reportUrl}`
           : undefined;
 
       if (socketPath && process.platform !== "win32") {
@@ -357,7 +439,10 @@ Bun.serve({
         try { rmSync(socketPath, { force: true }); } catch { /* ignore */ }
       }
 
-      const { cmd, args } = resolveCommand(player, videoUrl, startTime, socketPath ? { socketPath } : undefined);
+      const { cmd, args } = resolveCommand(player, videoUrl, startTime, {
+        socketPath,
+        scriptOpts,
+      });
 
       try {
         const proc = spawn(cmd, args, {
