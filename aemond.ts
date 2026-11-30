@@ -372,6 +372,35 @@ function corsHeaders() {
   };
 }
 
+/**
+ * Spawn a detached process and wait until the OS confirms it started.
+ * `spawn()` reports a missing executable (ENOENT) asynchronously via the
+ * "error" event, so responding right after calling it always looks like
+ * success. Resolves on "spawn", rejects on "error".
+ */
+function spawnDetached(cmd: string, args: string[]): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    const proc = spawn(cmd, args, { detached: true });
+    proc.once("spawn", () => {
+      proc.unref(); // let it run independently of this daemon
+      resolvePromise();
+    });
+    proc.once("error", reject);
+  });
+}
+
+function notInstalled(label: string, cmd: string) {
+  return json({ error: `${label} is not installed or not found at "${cmd}"` }, 404);
+}
+
+function spawnErrorResponse(label: string, cmd: string, err: NodeJS.ErrnoException) {
+  if (err.code === "ENOENT") return notInstalled(label, cmd);
+  if (err.code === "EACCES") {
+    return json({ error: `${label} at "${cmd}" is not executable` }, 500);
+  }
+  return json({ error: `Failed to launch ${label}: ${err.message}` }, 500);
+}
+
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -445,27 +474,20 @@ Bun.serve({
       });
 
       try {
-        const proc = spawn(cmd, args, {
-          detached: true,
-
-        });
-        proc.unref(); // let it run independently of this daemon
-        proc.on("error", (err) => {
-          console.error(`[${new Date().toISOString()}] Spawn error for "${cmd}":`, err.message);
-        });
-
-        if (socketPath && reportUrl && token) {
-          monitorMpv(socketPath, { reportUrl, token });
-        }
-
-        const displayUrl = args[0] ? extractFilename(args[0]) : "unknown";
-        console.log(`[${new Date().toISOString()}] Launched: ${cmd} "${displayUrl}" (start: ${startTime})`);
-
-        return json({ status: "launched", player });
+        await spawnDetached(cmd, args);
       } catch (err) {
-        console.error("Failed to spawn player:", err);
-        return json({ error: `Failed to launch player: ${(err as Error).message}` }, 500);
+        console.error(`[${new Date().toISOString()}] Spawn error for "${cmd}":`, (err as Error).message);
+        return spawnErrorResponse(player.toUpperCase(), cmd, err as NodeJS.ErrnoException);
       }
+
+      if (socketPath && reportUrl && token) {
+        monitorMpv(socketPath, { reportUrl, token });
+      }
+
+      const displayUrl = args[0] ? extractFilename(args[0]) : "unknown";
+      console.log(`[${new Date().toISOString()}] Launched: ${cmd} "${displayUrl}" (start: ${startTime})`);
+
+      return json({ status: "launched", player });
     }
 
     // ---------- Syncplay endpoint ----------
@@ -506,6 +528,12 @@ Bun.serve({
       const playerBuilder = players[player.toLowerCase()];
       const playerCmd = playerBuilder ? playerBuilder("", "").cmd : player;
 
+      // Syncplay launches the player itself, so a missing player would only
+      // fail inside Syncplay after we've already replied. Check it up front.
+      if (!Bun.which(playerCmd)) {
+        return notInstalled(player.toUpperCase(), playerCmd);
+      }
+
       // Build syncplay CLI args
       const syncArgs: string[] = [
         "--host", syncplayConfig.host,
@@ -518,25 +546,19 @@ Bun.serve({
       }
       syncArgs.push(videoUrl);
 
+      const syncplayCmd = process.platform === "darwin" ? "/Applications/Syncplay.app/Contents/MacOS/Syncplay" : "syncplay";
       try {
-        const syncplayCmd = process.platform === "darwin" ? "/Applications/Syncplay.app/Contents/MacOS/Syncplay" : "syncplay";
-        const proc = spawn(syncplayCmd, syncArgs, {
-          detached: true,
-        });
-        proc.unref();
-        proc.on("error", (err) => {
-          console.error(`[${new Date().toISOString()}] Syncplay spawn error:`, err.message);
-        });
-
-        const displayUrl = extractFilename(videoUrl);
-        console.log(`[${new Date().toISOString()}] Syncplay: ${playerCmd} → room "${syncplayConfig.room}" "${displayUrl}"`);
-
-        // SECURITY: Never return args or the decrypted URL
-        return json({ status: "launched", player, room: syncplayConfig.room });
+        await spawnDetached(syncplayCmd, syncArgs);
       } catch (err) {
-        console.error("Failed to spawn syncplay:", err);
-        return json({ error: `Failed to launch syncplay: ${(err as Error).message}` }, 500);
+        console.error(`[${new Date().toISOString()}] Syncplay spawn error:`, (err as Error).message);
+        return spawnErrorResponse("Syncplay", syncplayCmd, err as NodeJS.ErrnoException);
       }
+
+      const displayUrl = extractFilename(videoUrl);
+      console.log(`[${new Date().toISOString()}] Syncplay: ${playerCmd} → room "${syncplayConfig.room}" "${displayUrl}"`);
+
+      // SECURITY: Never return args or the decrypted URL
+      return json({ status: "launched", player, room: syncplayConfig.room });
     }
 
     return json({ error: "Not found" }, 404);
