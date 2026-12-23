@@ -4,6 +4,7 @@ local options = require 'mp.options'
 
 local cfg = {
   key = "n",
+  enabled = false,
 }
 options.read_options(cfg, "webdoma")
 
@@ -12,7 +13,8 @@ local overlay = nil
 local btn_rect = { x0 = 0, y0 = 0, x1 = 0, y1 = 0, bw = 0, bh = 0 }
 local hover = false
 local shown = false
-local bindingsOn = false
+local overlayBindingsOn = false
+local nextKeyBound = false
 local lastHoverCheck = 0
 
 local function log(line)
@@ -81,27 +83,35 @@ end
 -- ─── Interaction ─────────────────────────────────────────────────────────────
 
 local function on_next()
-  if not shown then
-    log("on_next ignored (not shown)")
-    return
-  end
-  log("on_next -> script-message webdoma-play-next")
+  log("on_next shown=" .. tostring(shown) .. " -> script-message webdoma-play-next")
   mp.commandv("script-message", "webdoma-play-next")
+end
+
+local function ensure_next_binding()
+  if nextKeyBound then return end
+  if not cfg.key or cfg.key == "" then return end
+  mp.add_key_binding(cfg.key, "webdoma-next", on_next)
+  nextKeyBound = true
+  log("bound key=" .. tostring(cfg.key))
 end
 
 local function hide_overlay()
   if shown and overlay then overlay:remove() end
   shown = false
   hover = false
-  if bindingsOn then
+  nextData = nil
+  if overlayBindingsOn then
     mp.remove_key_binding("webdoma-click")
     mp.remove_key_binding("webdoma-hover")
-    mp.remove_key_binding("webdoma-next")
-    bindingsOn = false
+    overlayBindingsOn = false
   end
 end
 
 -- ─── IPC Handlers (Commanded by aemond) ──────────────────────────────────────
+
+mp.register_script_message("webdoma-enable", function()
+  ensure_next_binding()
+end)
 
 mp.register_script_message("webdoma-show-overlay", function(dataJson)
   local parsed = utils.parse_json(dataJson)
@@ -110,6 +120,7 @@ mp.register_script_message("webdoma-show-overlay", function(dataJson)
     return
   end
   nextData = parsed
+  ensure_next_binding()
   log("show-overlay shown=" .. tostring(shown) .. " label=" .. tostring(parsed.episode_number))
 
   if shown then
@@ -141,9 +152,7 @@ mp.register_script_message("webdoma-show-overlay", function(dataJson)
     end
   end)
 
-  mp.add_key_binding(cfg.key, "webdoma-next", on_next)
-
-  bindingsOn = true
+  overlayBindingsOn = true
   render()
 end)
 
@@ -151,3 +160,7 @@ mp.register_script_message("webdoma-hide-overlay", function()
   log("hide-overlay shown=" .. tostring(shown))
   hide_overlay()
 end)
+
+if cfg.enabled then
+  ensure_next_binding()
+end

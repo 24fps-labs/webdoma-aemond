@@ -6,13 +6,49 @@ import { connect } from "node:net";
 import { tmpdir } from "os";
 import { fileURLToPath } from "url";
 
-const PORT = 9070;
-const CRED_KEY = process.env.AEMOND_CRED_KEY;
+const PORT = Number(process.env.AEMOND_PORT || process.env.PORT) || 9070;
+
+const SCRIPT_DIR = typeof __dirname !== "undefined"
+  ? __dirname
+  : dirname(fileURLToPath(import.meta.url));
+
+function loadLocalEnv(): Record<string, string> {
+  const envPath = resolve(SCRIPT_DIR, ".env");
+  if (!existsSync(envPath)) return {};
+
+  const map: Record<string, string> = {};
+  for (const line of readFileSync(envPath, "utf8").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    let val = trimmed.slice(eqIdx + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    map[key] = val;
+  }
+  return map;
+}
+
+const localEnv = loadLocalEnv();
+const CRED_KEY = process.env.AEMOND_CRED_KEY !== undefined ? process.env.AEMOND_CRED_KEY : localEnv.AEMOND_CRED_KEY;
+const rawMcpApiKey = process.env.MCP_API_KEY !== undefined ? process.env.MCP_API_KEY : localEnv.MCP_API_KEY;
+const MCP_API_KEY = rawMcpApiKey?.trim() || undefined;
 
 if (!CRED_KEY) {
   console.warn("\n⚠️  WARNING: AEMOND_CRED_KEY environment variable is not set!");
   console.warn("⚠️  Decryption of secure WebDoMa links will fail.");
   console.warn("⚠️  Please set AEMOND_CRED_KEY to the shared secret from your server's .env\n");
+}
+
+if (!MCP_API_KEY) {
+  console.warn("\n⚠️  WARNING: MCP_API_KEY environment variable is not set!");
+  console.warn("⚠️  Progress reporting and next-episode fetching will fail.");
+  console.warn("⚠️  Please set MCP_API_KEY in .env to your Relay MCP API key.\n");
+} else {
+  console.log("✅ MCP API key loaded");
 }
 
 const ALGORITHM = "aes-256-gcm";
@@ -28,11 +64,7 @@ interface SyncplayConfig {
 
 function loadSyncplayConfig(): SyncplayConfig | null {
   // Look for syncplay.conf next to this script
-  const scriptDir = typeof __dirname !== "undefined"
-    ? __dirname
-    : dirname(fileURLToPath(import.meta.url));
-
-  const confPath = resolve(scriptDir, "syncplay.conf");
+  const confPath = resolve(SCRIPT_DIR, "syncplay.conf");
   if (!existsSync(confPath)) {
     console.warn(`⚠️  syncplay.conf not found at ${confPath} — Syncplay endpoint will fail.`);
     return null;
@@ -95,7 +127,6 @@ interface PlayRequest {
   torrent_id?: number;
   file_id?: number;
   account_id?: number;
-  token?: string;
   reportUrl?: string;
 }
 
@@ -130,7 +161,7 @@ const players: Record<
   mpv: (url, startTime, opts) => {
     const args = [url, `--start=${startTime}`];
     if (opts?.socketPath) args.push(`--input-ipc-server=${opts.socketPath}`);
-    if (opts?.scriptOpts) args.push(`--script-opts=${opts.scriptOpts}`);
+    if (opts?.scriptOpts) args.push(`--script-opts-append=${opts.scriptOpts}`);
     return { cmd: "mpv", args };
   },
   vlc: (url, startTime) => ({
@@ -160,7 +191,9 @@ function resolveCommand(
 
 interface MpvMonitorOptions {
   reportUrl: string;
-  token: string;
+  accountId: number;
+  torrentId: number;
+  fileId: number;
 }
 
 // mpv creates the IPC socket itself; the daemon connects as a client.
@@ -177,9 +210,14 @@ function buildMpvSocketPath(torrentId?: number, fileId?: number): string {
 // reports playback position back to the server. Fire-and-forget; failures are
 // logged and never crash the daemon.
 function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
-  let currentToken = opts.token;
+  let currentAccountId = opts.accountId;
+  let currentTorrentId = opts.torrentId;
+  let currentFileId = opts.fileId;
   let nextData: any = null;
-  let fetchStarted = false;
+  let autoPrefetchAttempted = false;
+  let fetchInFlight = false;
+  let noNextEpisode = false;
+  let playOnFetch = false;
   let switching = false;
 
   let client: ReturnType<typeof connect> | null = null;
@@ -192,47 +230,161 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
   let reportInterval: ReturnType<typeof setInterval> | null = null;
   let finished = false;
 
+  const authHeaders = () => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (MCP_API_KEY) {
+      headers.Authorization = `Bearer ${MCP_API_KEY}`;
+    }
+    return headers;
+  };
+
+  const sendIpc = (command: unknown[]) => {
+    if (client && !client.destroyed) {
+      try {
+        client.write(JSON.stringify({ command }) + "\n");
+      } catch {
+        // ignore write failures during teardown
+      }
+    }
+  };
+
+  const showOsd = (text: string, durationMs = 2500) => {
+    sendIpc(["show-text", text, durationMs]);
+  };
+
   const report = (position: number, duration: number | null, completed: boolean) => {
-    if (finished) return;
+    if (finished || !MCP_API_KEY) return;
     lastReported = position;
     fetch(opts.reportUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders(),
       body: JSON.stringify({
-        token: currentToken,
+        account_id: currentAccountId,
+        torrent_id: currentTorrentId,
+        file_id: currentFileId,
         position: Math.max(0, position),
         duration: duration ?? null,
         completed,
       }),
-    }).catch(() => {});
+    })
+      .then((res) => {
+        if (!res.ok) {
+          console.warn(`[${new Date().toISOString()}] Progress report failed: HTTP ${res.status}`);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const playNextEpisode = () => {
+    if (!nextData || switching) return;
+    switching = true;
+    report(lastPos, lastDuration, true);
+    const next = nextData;
+    currentAccountId = next.account_id;
+    currentTorrentId = next.torrent_id;
+    currentFileId = next.file_id;
+    nextData = null;
+    lastPos = 0;
+    lastDuration = null;
+    lastReported = 0;
+    autoPrefetchAttempted = false;
+    fetchInFlight = false;
+    noNextEpisode = false;
+    playOnFetch = false;
+    sendIpc(["loadfile", next.url, "replace", -1, "start=" + (next.startTime || "00:00")]);
+    sendIpc(["script-message", "webdoma-hide-overlay"]);
   };
 
   const fetchNextEpisode = async (retriesLeft = 1) => {
+    if (!MCP_API_KEY) {
+      console.error("fetchNextEpisode skipped: MCP_API_KEY is not set");
+      if (playOnFetch) {
+        playOnFetch = false;
+        showOsd("Relay: MCP_API_KEY is not set in Aemond .env", 3000);
+      }
+      return;
+    }
+
+    fetchInFlight = true;
+    const targetAccountId = currentAccountId;
+    const targetTorrentId = currentTorrentId;
+    const targetFileId = currentFileId;
+
     try {
       const url = opts.reportUrl.replace(/\/api\/progress$/, "/api/next-episode");
       const res = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: currentToken }),
+        headers: authHeaders(),
+        body: JSON.stringify({
+          account_id: targetAccountId,
+          torrent_id: targetTorrentId,
+          file_id: targetFileId,
+        }),
       });
-      if (res.status === 409 && retriesLeft > 0) {
-        // CDN lock held — single retry after ~1.5s
-        setTimeout(() => fetchNextEpisode(retriesLeft - 1), 1500);
+
+      if (
+        finished ||
+        targetAccountId !== currentAccountId ||
+        targetTorrentId !== currentTorrentId ||
+        targetFileId !== currentFileId
+      ) {
         return;
       }
+
+      if (res.status === 409 && retriesLeft > 0) {
+        // CDN lock held — single retry after ~1.5s
+        setTimeout(() => {
+          if (
+            !finished &&
+            targetAccountId === currentAccountId &&
+            targetTorrentId === currentTorrentId &&
+            targetFileId === currentFileId
+          ) {
+            fetchNextEpisode(retriesLeft - 1);
+          }
+        }, 1500);
+        return;
+      }
+
+      fetchInFlight = false;
+
       if (res.ok) {
         const data = await res.json();
         if (data.next) {
           nextData = data.next;
-          if (client && !switching) {
-            client.write(JSON.stringify({
-              command: ["script-message", "webdoma-show-overlay", JSON.stringify(nextData)]
-            }) + "\n");
+          if (playOnFetch) {
+            playNextEpisode();
+          } else if (!switching) {
+            sendIpc(["script-message", "webdoma-show-overlay", JSON.stringify(nextData)]);
           }
+        } else {
+          noNextEpisode = true;
+          if (playOnFetch) {
+            playOnFetch = false;
+            showOsd("No next episode");
+          }
+        }
+      } else {
+        console.error(`fetchNextEpisode failed: HTTP ${res.status}`);
+        if (playOnFetch) {
+          playOnFetch = false;
+          showOsd(`Failed to fetch next episode (${res.status})`, 3000);
         }
       }
     } catch (e) {
+      if (
+        targetAccountId !== currentAccountId ||
+        targetTorrentId !== currentTorrentId ||
+        targetFileId !== currentFileId
+      ) {
+        return;
+      }
+      fetchInFlight = false;
       console.error("fetchNextEpisode error", e);
+      if (playOnFetch) {
+        playOnFetch = false;
+        showOsd("Failed to fetch next episode", 3000);
+      }
     }
   };
 
@@ -256,9 +408,16 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
       if (msg.id === 1 && typeof msg.data === "number") {
         // time-pos fires many times/sec — just cache it (debounced via interval)
         lastPos = msg.data;
-        if (lastDuration && !fetchStarted && !switching) {
+        if (
+          lastDuration &&
+          !autoPrefetchAttempted &&
+          !fetchInFlight &&
+          !nextData &&
+          !noNextEpisode &&
+          !switching
+        ) {
           if (lastDuration - lastPos <= 40) {
-            fetchStarted = true;
+            autoPrefetchAttempted = true;
             fetchNextEpisode();
           }
         }
@@ -272,20 +431,20 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
         lastDuration = typeof msg.data === "number" ? msg.data : null;
       }
     } else if (msg.event === "client-message" && msg.args && msg.args[0] === "webdoma-play-next") {
-      if (!nextData || switching) return;
-      switching = true;
-      report(lastPos, lastDuration, true);
-      currentToken = nextData.token;
-      if (client) {
-        client.write(JSON.stringify({
-          command: ["loadfile", nextData.url, "replace", -1, "start=" + (nextData.startTime || "00:00")]
-        }) + "\n");
-        client.write(JSON.stringify({
-          command: ["script-message", "webdoma-hide-overlay"]
-        }) + "\n");
+      if (switching) return;
+      if (nextData) {
+        playNextEpisode();
+        return;
       }
-      nextData = null;
-      fetchStarted = false;
+      if (noNextEpisode) {
+        showOsd("No next episode");
+        return;
+      }
+      playOnFetch = true;
+      showOsd("Fetching next episode...", 2000);
+      if (!fetchInFlight) {
+        fetchNextEpisode();
+      }
     } else if (msg.event === "end-file") {
       if (switching) {
         // Intermediate end-file of the replaced file (reason=stop). Only a
@@ -316,6 +475,7 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
       sock.write('{"command":["observe_property", 1, "time-pos"]}\n');
       sock.write('{"command":["observe_property", 2, "pause"]}\n');
       sock.write('{"command":["observe_property", 3, "duration"]}\n');
+      sock.write('{"command":["script-message","webdoma-enable"]}\n');
       // Periodic checkpoint every 15s (covers crash/kill/machine sleep)
       reportInterval = setInterval(() => {
         if (playing && Math.abs(lastPos - lastReported) >= 5) {
@@ -380,7 +540,7 @@ function corsHeaders() {
  */
 function spawnDetached(cmd: string, args: string[]): Promise<void> {
   return new Promise((resolvePromise, reject) => {
-    const proc = spawn(cmd, args, { detached: true });
+    const proc = spawn(cmd, args, { detached: true, stdio: "ignore" });
     proc.once("spawn", () => {
       proc.unref(); // let it run independently of this daemon
       resolvePromise();
@@ -429,7 +589,7 @@ Bun.serve({
         return json({ error: "Invalid JSON body" }, 400);
       }
 
-      const { player, url: requestUrl, cipher, startTime = "00:00", torrent_id, file_id, reportUrl, token } = body;
+      const { player, url: requestUrl, cipher, startTime = "00:00", account_id, torrent_id, file_id, reportUrl } = body;
 
       if (!player) {
         return json({ error: "Missing required field: 'player'" }, 400);
@@ -449,19 +609,19 @@ Bun.serve({
         return json({ error: `Decryption failed: ${err.message}` }, 401);
       }
 
-      // mpv only: enable IPC + progress reporting when the caller supplied a
-      // reportUrl and token. Backward-compatible — old callers skip this.
+      // mpv only: enable IPC + progress reporting when the caller supplied
+      // reportUrl and media IDs. Backward-compatible — old callers skip this.
       const isMpv = (player || "").toLowerCase() === "mpv";
+      const hasMediaIds =
+        typeof account_id === "number" &&
+        typeof torrent_id === "number" &&
+        typeof file_id === "number";
       const socketPath =
-        isMpv && reportUrl && token
+        isMpv && reportUrl && hasMediaIds
           ? buildMpvSocketPath(torrent_id, file_id)
           : undefined;
-      // Passed to the webdoma_next.lua script (overlay + next-episode fetch).
-      // Same guard as socketPath; never logged.
-      const scriptOpts =
-        isMpv && reportUrl && token
-          ? `webdoma-token=${token},webdoma-report-url=${reportUrl}`
-          : undefined;
+      // Passed to the webdoma_next.lua script (overlay + next-episode hotkey).
+      const scriptOpts = socketPath ? "webdoma-enabled=yes" : undefined;
 
       if (socketPath && process.platform !== "win32") {
         // Remove a stale socket file left over from a previous run
@@ -480,8 +640,13 @@ Bun.serve({
         return spawnErrorResponse(player.toUpperCase(), cmd, err as NodeJS.ErrnoException);
       }
 
-      if (socketPath && reportUrl && token) {
-        monitorMpv(socketPath, { reportUrl, token });
+      if (socketPath && reportUrl && hasMediaIds) {
+        monitorMpv(socketPath, {
+          reportUrl,
+          accountId: account_id,
+          torrentId: torrent_id,
+          fileId: file_id,
+        });
       }
 
       const displayUrl = args[0] ? extractFilename(args[0]) : "unknown";
