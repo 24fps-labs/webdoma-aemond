@@ -1,2 +1,3 @@
 .env
 syncplay.conf
+*.tsbuildinfo

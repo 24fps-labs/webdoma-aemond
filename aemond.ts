@@ -1,5 +1,5 @@
 import { spawn } from "child_process";
-import { createDecipheriv, createHash } from "crypto";
+import { createDecipheriv, createHash, timingSafeEqual } from "crypto";
 import { readFileSync, existsSync, rmSync } from "fs";
 import { resolve, dirname } from "path";
 import { connect } from "node:net";
@@ -36,6 +36,8 @@ const localEnv = loadLocalEnv();
 const CRED_KEY = process.env.AEMOND_CRED_KEY !== undefined ? process.env.AEMOND_CRED_KEY : localEnv.AEMOND_CRED_KEY;
 const rawMcpApiKey = process.env.MCP_API_KEY !== undefined ? process.env.MCP_API_KEY : localEnv.MCP_API_KEY;
 const MCP_API_KEY = rawMcpApiKey?.trim() || undefined;
+const rawDaemonKey = process.env.DAEMON_KEY !== undefined ? process.env.DAEMON_KEY : localEnv.DAEMON_KEY;
+const DAEMON_KEY = rawDaemonKey?.trim() || undefined;
 
 if (!CRED_KEY) {
   console.warn("\n⚠️  WARNING: AEMOND_CRED_KEY environment variable is not set!");
@@ -43,12 +45,31 @@ if (!CRED_KEY) {
   console.warn("⚠️  Please set AEMOND_CRED_KEY to the shared secret from your server's .env\n");
 }
 
-if (!MCP_API_KEY) {
-  console.warn("\n⚠️  WARNING: MCP_API_KEY environment variable is not set!");
-  console.warn("⚠️  Progress reporting and next-episode fetching will fail.");
-  console.warn("⚠️  Please set MCP_API_KEY in .env to your Relay MCP API key.\n");
-} else {
-  console.log("✅ MCP API key loaded");
+if (DAEMON_KEY) {
+  console.log("✅ 24fps daemon key loaded");
+}
+if (MCP_API_KEY) {
+  console.log("✅ Relay MCP API key loaded");
+}
+if (!DAEMON_KEY && !MCP_API_KEY) {
+  console.warn("\n⚠️  WARNING: Neither DAEMON_KEY nor MCP_API_KEY is set!");
+  console.warn("⚠️  Progress reporting and next-episode fetching will be skipped.");
+  console.warn("⚠️  Set DAEMON_KEY (24fps) and/or MCP_API_KEY (Relay) in .env.\n");
+}
+
+function computeKeyFingerprint(key: string, prefix: string): string {
+  return createHash("sha256").update(`${prefix}${key}`).digest("hex").slice(0, 32);
+}
+
+function fingerprintsMatch(configuredKey: string, providedId: string, prefix: string): boolean {
+  const expected = computeKeyFingerprint(configuredKey, prefix);
+  if (expected.length !== providedId.length || !/^[0-9a-f]+$/i.test(providedId)) {
+    return false;
+  }
+  const a = Buffer.from(expected, "hex");
+  const b = Buffer.from(providedId, "hex");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
 const ALGORITHM = "aes-256-gcm";
@@ -127,6 +148,8 @@ interface PlayRequest {
   torrent_id?: number;
   file_id?: number;
   account_id?: number;
+  daemon_key_id?: string;
+  mcp_key_id?: string;
   reportUrl?: string;
 }
 
@@ -190,9 +213,11 @@ function resolveCommand(
 // ---------- mpv resume monitoring ----------
 
 interface MpvMonitorOptions {
+  mode: "24fps" | "relay";
+  apiKey: string;
   reportUrl: string;
-  accountId: number;
-  torrentId: number;
+  accountId?: number;
+  torrentId?: number;
   fileId: number;
 }
 
@@ -232,11 +257,16 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
 
   const authHeaders = () => {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (MCP_API_KEY) {
-      headers.Authorization = `Bearer ${MCP_API_KEY}`;
+    if (opts.apiKey) {
+      headers.Authorization = `Bearer ${opts.apiKey}`;
     }
     return headers;
   };
+
+  const buildMediaBody = (accountId: number | undefined, torrentId: number | undefined, fileId: number) =>
+    opts.mode === "24fps"
+      ? { file_id: fileId }
+      : { account_id: accountId, torrent_id: torrentId, file_id: fileId };
 
   const sendIpc = (command: unknown[]) => {
     if (client && !client.destroyed) {
@@ -253,15 +283,13 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
   };
 
   const report = (position: number, duration: number | null, completed: boolean) => {
-    if (finished || !MCP_API_KEY) return;
+    if (finished || !opts.apiKey) return;
     lastReported = position;
     fetch(opts.reportUrl, {
       method: "POST",
       headers: authHeaders(),
       body: JSON.stringify({
-        account_id: currentAccountId,
-        torrent_id: currentTorrentId,
-        file_id: currentFileId,
+        ...buildMediaBody(currentAccountId, currentTorrentId, currentFileId),
         position: Math.max(0, position),
         duration: duration ?? null,
         completed,
@@ -280,8 +308,10 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
     switching = true;
     report(lastPos, lastDuration, true);
     const next = nextData;
-    currentAccountId = next.account_id;
-    currentTorrentId = next.torrent_id;
+    if (opts.mode === "relay") {
+      currentAccountId = next.account_id;
+      currentTorrentId = next.torrent_id;
+    }
     currentFileId = next.file_id;
     nextData = null;
     lastPos = 0;
@@ -296,11 +326,12 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
   };
 
   const fetchNextEpisode = async (retriesLeft = 1) => {
-    if (!MCP_API_KEY) {
-      console.error("fetchNextEpisode skipped: MCP_API_KEY is not set");
+    if (!opts.apiKey) {
+      const keyName = opts.mode === "24fps" ? "DAEMON_KEY" : "MCP_API_KEY";
+      console.error(`fetchNextEpisode skipped: ${keyName} is not set`);
       if (playOnFetch) {
         playOnFetch = false;
-        showOsd("Relay: MCP_API_KEY is not set in Aemond .env", 3000);
+        showOsd(`${keyName} is not set in Aemond .env`, 3000);
       }
       return;
     }
@@ -315,11 +346,7 @@ function monitorMpv(socketPath: string, opts: MpvMonitorOptions) {
       const res = await fetch(url, {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify({
-          account_id: targetAccountId,
-          torrent_id: targetTorrentId,
-          file_id: targetFileId,
-        }),
+        body: JSON.stringify(buildMediaBody(targetAccountId, targetTorrentId, targetFileId)),
       });
 
       if (
@@ -589,7 +616,18 @@ Bun.serve({
         return json({ error: "Invalid JSON body" }, 400);
       }
 
-      const { player, url: requestUrl, cipher, startTime = "00:00", account_id, torrent_id, file_id, reportUrl } = body;
+      const {
+        player,
+        url: requestUrl,
+        cipher,
+        startTime = "00:00",
+        account_id,
+        torrent_id,
+        file_id,
+        daemon_key_id,
+        mcp_key_id,
+        reportUrl,
+      } = body;
 
       if (!player) {
         return json({ error: "Missing required field: 'player'" }, 400);
@@ -609,17 +647,58 @@ Bun.serve({
         return json({ error: `Decryption failed: ${err.message}` }, 401);
       }
 
-      // mpv only: enable IPC + progress reporting when the caller supplied
-      // reportUrl and media IDs. Backward-compatible — old callers skip this.
       const isMpv = (player || "").toLowerCase() === "mpv";
-      const hasMediaIds =
+      const isRelayRequest =
         typeof account_id === "number" &&
         typeof torrent_id === "number" &&
         typeof file_id === "number";
-      const socketPath =
-        isMpv && reportUrl && hasMediaIds
-          ? buildMpvSocketPath(torrent_id, file_id)
-          : undefined;
+      const is24fpsRequest =
+        !isRelayRequest && typeof file_id === "number" && Boolean(reportUrl);
+
+      let monitorOpts: MpvMonitorOptions | null = null;
+      let warning: string | undefined;
+
+      if (isMpv && reportUrl) {
+        if (is24fpsRequest) {
+          if (!DAEMON_KEY) {
+            warning = "No DAEMON_KEY is set in Aemond .env — Continue Watching won't update.";
+          } else if (
+            typeof daemon_key_id !== "string" ||
+            !fingerprintsMatch(DAEMON_KEY, daemon_key_id, "daemon-fp:")
+          ) {
+            warning = "DAEMON_KEY doesn't match this 24fps account — Continue Watching won't update.";
+          } else {
+            monitorOpts = {
+              mode: "24fps",
+              apiKey: DAEMON_KEY,
+              reportUrl,
+              fileId: file_id,
+            };
+          }
+        } else if (isRelayRequest) {
+          if (!MCP_API_KEY) {
+            warning = "No MCP_API_KEY is set in Aemond .env — Continue Watching won't update.";
+          } else if (
+            typeof mcp_key_id !== "string" ||
+            !fingerprintsMatch(MCP_API_KEY, mcp_key_id, "mcp-fp:")
+          ) {
+            warning = "MCP_API_KEY doesn't match this Relay account — Continue Watching won't update.";
+          } else {
+            monitorOpts = {
+              mode: "relay",
+              apiKey: MCP_API_KEY,
+              reportUrl,
+              accountId: account_id,
+              torrentId: torrent_id,
+              fileId: file_id,
+            };
+          }
+        }
+      }
+
+      const socketPath = monitorOpts
+        ? buildMpvSocketPath(monitorOpts.torrentId, monitorOpts.fileId)
+        : undefined;
       // Passed to the webdoma_next.lua script (overlay + next-episode hotkey).
       const scriptOpts = socketPath ? "webdoma-enabled=yes" : undefined;
 
@@ -640,19 +719,21 @@ Bun.serve({
         return spawnErrorResponse(player.toUpperCase(), cmd, err as NodeJS.ErrnoException);
       }
 
-      if (socketPath && reportUrl && hasMediaIds) {
-        monitorMpv(socketPath, {
-          reportUrl,
-          accountId: account_id,
-          torrentId: torrent_id,
-          fileId: file_id,
-        });
+      if (socketPath && monitorOpts) {
+        monitorMpv(socketPath, monitorOpts);
       }
 
       const displayUrl = args[0] ? extractFilename(args[0]) : "unknown";
       console.log(`[${new Date().toISOString()}] Launched: ${cmd} "${displayUrl}" (start: ${startTime})`);
 
-      return json({ status: "launched", player });
+      const response: Record<string, unknown> = { status: "launched", player };
+      if (is24fpsRequest || isRelayRequest) {
+        response.progressSync = Boolean(monitorOpts);
+      }
+      if (warning) {
+        response.warning = warning;
+      }
+      return json(response);
     }
 
     // ---------- Syncplay endpoint ----------
